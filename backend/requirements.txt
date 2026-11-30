@@ -21,6 +21,7 @@ chromadb
 apscheduler
 
 mcp
+fastmcp
 cryptography
 
 pytest

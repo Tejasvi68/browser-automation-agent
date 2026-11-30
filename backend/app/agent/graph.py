@@ -830,7 +830,7 @@ class BrowserAgentOrchestrator:
                 or (target_element or {}).get("placeholder")
                 or ("credential entry" if "{{VAULT:" in str(params.get("text", "")) else action)
             )
-            reason = f"Action '{target_name}' requires your approval before it runs."
+            reason = f"Action '{target_name}' requires human approval before it runs."
 
             # Register the pending approval request so the frontend can show it
             approval_manager.request_approval(
