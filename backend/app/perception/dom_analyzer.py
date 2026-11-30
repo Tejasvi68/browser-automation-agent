@@ -120,9 +120,15 @@ DOM_EXTRACTION_SCRIPT = """
 
     // Stamp the element with its index so click/type actions can find it
     el.setAttribute('data-aura-id', String(index));
+    const selector = el.id
+      ? `#${CSS.escape(el.id)}`
+      : el.getAttribute('data-testid')
+        ? `[data-testid="${CSS.escape(el.getAttribute('data-testid'))}"]`
+        : `[data-aura-id="${index}"]`;
 
     elements.push({
       element_id: index,
+      selector,
       tag,
       type,
       text,
@@ -222,6 +228,7 @@ class DOMAnalyzer:
 
         for el in snapshot.get("interactive_elements", []):
             parts = [f"[{el['element_id']}] <{el['tag']}>"]
+            if el.get("selector"): parts.append(f'selector="{el["selector"]}"')
             if el.get("type"):        parts.append(f"type={el['type']}")
             if el.get("text"):        parts.append(f'text="{el["text"]}"')
             if el.get("tag") in ("input", "textarea", "select"):

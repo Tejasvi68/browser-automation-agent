@@ -20,15 +20,14 @@ class MockPlanner:
 @pytest.mark.asyncio
 async def test_langgraph_agent_completes_task_and_saves_rag_memory():
     manager = BrowserManager()
-    await manager.start()
+    page = await manager.start()
 
     store = WorkflowVectorStore(in_memory=True)
     memory = WorkflowMemory(vector_store=store)
 
-    html = "data:text/html;charset=utf-8,<html><head><title>Store</title></head><body><h2 class='price'>₹49,999</h2></body></html>"
+    await page.set_content("<html><head><title>Store</title></head><body><h2 class='price'>₹49,999</h2></body></html>")
     planner = MockPlanner(
         [
-            {"thought": "Open store page", "action": "navigate", "params": {"url": html}, "is_sensitive": False},
             {"thought": "Extract product price", "action": "extract_text", "params": {"selector": ".price"}, "is_sensitive": False},
             {"thought": "Done", "action": "finish", "params": {}, "is_sensitive": False, "final_answer": "Price is ₹49,999"},
         ]
@@ -79,13 +78,12 @@ async def test_langgraph_agent_completes_task_and_saves_rag_memory():
 @pytest.mark.asyncio
 async def test_langgraph_agent_pauses_on_sensitive_submit():
     manager = BrowserManager()
-    await manager.start()
+    page = await manager.start()
 
-    html = "data:text/html,<html><body><form><button id='submit-order' type='submit'>Place Order</button></form></body></html>"
+    await page.set_content("<html><body><form><button id='submit-order' type='submit'>Place Order</button></form></body></html>")
     planner = MockPlanner(
         [
-            {"thought": "Open checkout", "action": "navigate", "params": {"url": html}, "is_sensitive": False},
-            {"thought": "Click place order", "action": "click", "params": {"selector": "#submit-order"}, "is_sensitive": True},
+            {"thought": "Click place order", "action": "click", "params": {"element_id": 1, "target_label": "Place Order"}, "is_sensitive": True},
         ]
     )
 
