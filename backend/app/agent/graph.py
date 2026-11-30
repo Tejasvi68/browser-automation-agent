@@ -37,6 +37,28 @@ def _get_langfuse_callbacks(run_id: str, user_id: str) -> list:
         return []
 
 
+def _host_matches_named_domain(host: str, task: str) -> bool:
+    """Allow URL normalization (for example, www.amazon.com) for a domain named by the user."""
+    candidate = (host or "").lower().rstrip(".")
+    if candidate.startswith("www."):
+        candidate = candidate[4:]
+    if not candidate:
+        return False
+
+    # A spoken request commonly names a bare domain without scheme or www.
+    # Match on DNS label boundaries so amazon.com does not authorize
+    # notamazon.com, amazon.com.attacker.example, or a different TLD.
+    named_domains = re.findall(
+        r"(?<![a-z0-9-])(?:www\.)?(?:[a-z0-9-]+\.)+[a-z]{2,}(?![a-z0-9-])",
+        str(task or "").lower(),
+    )
+    for named in named_domains:
+        named = named.removeprefix("www.").rstrip(".")
+        if candidate == named or candidate.endswith("." + named):
+            return True
+    return False
+
+
 # ── Orchestrator ──────────────────────────────────────────────────────────────
 
 class BrowserAgentOrchestrator:
@@ -141,6 +163,19 @@ class BrowserAgentOrchestrator:
         that the planner LLM can read (element IDs, labels, visible text).
         """
         page = self.browser.active_page
+        requested_search = self._requested_search_query(state.get("task", ""))
+        login_succeeded = any(
+            step.get("success") and step.get("login_submission")
+            for step in state.get("steps_history", [])
+        )
+        if requested_search and login_succeeded:
+            try:
+                await page.locator(
+                    "input[type='search'], input[placeholder*='search' i], input[aria-label*='search' i], [role='searchbox']"
+                ).first.wait_for(state="visible", timeout=10000)
+            except Exception:
+                # Perception can still use a custom search control if the standard field is absent.
+                pass
         snapshot = await self.dom.inspect(page)
         formatted = self.dom.format_for_prompt(snapshot)
         return {"dom_snapshot": snapshot, "formatted_dom": formatted}
@@ -183,6 +218,32 @@ class BrowserAgentOrchestrator:
                     "final_answer": "Stopped: maximum step limit reached.",
                 },
             }
+
+        # Link requests can be completed from one bounded DOM extraction.
+        # Finish deterministically as soon as that extraction returned real
+        # result anchors, instead of asking the planner to scrape repeatedly.
+        if re.search(r"\b(?:links?|urls?)\b", state.get("task", ""), re.I):
+            extracted_text = "\n".join(str(item) for item in state.get("extracted_data", []))
+            if "Result links:" in extracted_text and any(
+                step.get("success") and step.get("action") == "extract_text"
+                for step in state.get("steps_history", [])
+            ):
+                link_lines = []
+                seen_urls = set()
+                for line in extracted_text.splitlines():
+                    line = line.strip()
+                    if not line.startswith("- "):
+                        continue
+                    match = re.search(r"https?://\S+", line)
+                    if not match:
+                        continue
+                    url = match.group(0).rstrip(".,;:!?)\\\"'`}")
+                    if url not in seen_urls:
+                        seen_urls.add(url)
+                        link_lines.append(line[:line.find(match.group(0))] + url)
+                if link_lines:
+                    answer = "Here are the result links I found:\n" + "\n".join(link_lines[:15])
+                    return {"next_action": {"action": "finish", "params": {}, "final_answer": answer}}
 
         step_num = state["step_count"] + 1
         print(f"[STEP {step_num}] Planning next action...", flush=True)
@@ -245,25 +306,118 @@ class BrowserAgentOrchestrator:
                 }
             decision = corrected
 
+        # A search typed before an authentication wall may be discarded by the
+        # site. Re-submit the user's query once the login form has succeeded.
+        successful_login = next((
+            step for step in reversed(state.get("steps_history", []))
+            if step.get("success") and step.get("login_submission")
+        ), None)
+        search_query = self._requested_search_query(state.get("task", ""))
+        search_was_retried = bool(successful_login and any(
+            step.get("success")
+            and step.get("step", 0) > successful_login.get("step", 0)
+            and step.get("action") == "type"
+            and re.search(
+                r"search",
+                str(step.get("target_label", "")) + " " + str((step.get("params") or {}).get("selector", "")),
+                re.I,
+            )
+            for step in state.get("steps_history", [])
+        ))
+        if successful_login and search_query and not search_was_retried:
+            search_field = next((
+                item for item in snapshot.get("interactive_elements", [])
+                if item.get("tag") in ("input", "textarea")
+                and re.search(r"search", " ".join(str(item.get(key, "")) for key in (
+                    "label", "placeholder", "aria_label", "name", "autocomplete",
+                )), re.I)
+            ), None)
+            if search_field:
+                decision = {
+                    "action": "type",
+                    "params": {"element_id": search_field["element_id"], "text": search_query, "clear": True, "press_enter": True},
+                    "thought": "Submit the requested search after successful login; the site may have discarded the earlier query.",
+                    "is_sensitive": False,
+                }
+
         page_text = str(snapshot.get("visible_text_snippet", "")).lower()
-        task_requests_login = bool(re.search(r"\b(log\s*in|sign\s*in|authenticate)\b", state.get("task", ""), re.I))
+        task_requests_signup = bool(re.search(
+            r"\b(sign\s*up|signup|register|create\s+(?:(?:an?|new)\s+)?account)\b",
+            state.get("task", ""), re.I,
+        ))
+        task_requests_login = bool(re.search(r"\b(login|log\s*in|sign\s*in|authenticate)\b", state.get("task", ""), re.I))
         login_required = self._login_required(page_text)
         login_rejected = self._login_rejected(page_text)
         login_submission_attempted = any(
             step.get("login_submission")
             for step in state.get("steps_history", [])
         )
-        password_field = next((
+        password_fields = [
             item for item in snapshot.get("interactive_elements", [])
             if str(item.get("type", "")).lower() == "password"
+        ]
+        username_fields = [
+            item for item in snapshot.get("interactive_elements", [])
+            if item.get("tag") == "input"
+            and re.search(
+                r"email|user(name)?",
+                " ".join(str(item.get(key, "")) for key in ("type", "label", "placeholder", "aria_label", "name", "autocomplete")),
+                re.I,
+            )
+        ]
+        password_field = next((
+            password for password in password_fields
+            if any(
+                (password.get("in_dialog") and username.get("in_dialog"))
+                or (
+                    password.get("form_key")
+                    and password.get("form_key") == username.get("form_key")
+                )
+                for username in username_fields
+            )
         ), None)
-        auth_form_visible = bool(password_field)
+        auth_form_visible = password_field is not None
+        password_form_key = password_field.get("form_key") if password_field else None
+        auth_form_elements = [
+            item for item in snapshot.get("interactive_elements", [])
+            if password_field and (
+                (item.get("form_key") == password_form_key if password_form_key else item.get("in_form"))
+                or item.get("in_dialog")
+            )
+        ]
+        # Keep auth classification inside the active dialog/form. Main-page
+        # marketing copy behind an overlay can mention account creation while
+        # the open dialog is a login form.
+        auth_context = snapshot.get("dialog_text_snippet") or " ".join(
+            str(item.get(key, ""))
+            for item in auth_form_elements
+            for key in ("text", "label", "placeholder", "aria_label", "name")
+        )
+        signup_submit_visible = any(
+            (
+                (item.get("in_form") and (not password_form_key or item.get("form_key") == password_form_key))
+                or (item.get("in_dialog") and password_field)
+            )
+            and re.search(
+                r"\b(sign\s*up|signup|register|create\s+account|join\s+for\s+free)\b",
+                " ".join(str(item.get(key, "")) for key in ("text", "aria_label", "label", "name")),
+                re.I,
+            )
+            for item in snapshot.get("interactive_elements", [])
+        )
+        signup_form_visible = bool(
+            auth_form_visible
+            and (
+                signup_submit_visible
+                or re.search(r"create\s+(an?\s+)?account|confirm\s+password|new\s+password|create\s+password|join\s+pinterest\s+for\s+free", auth_context, re.I)
+            )
+        )
 
         if login_rejected or (login_submission_attempted and (login_required or auth_form_visible)):
             message = (
-                "The website rejected the login details. No output was generated; verify the saved credential and try again."
+                "The website rejected the saved login details. Check the matching Vault email and password, then retry."
                 if login_rejected
-                else "The login form remained open after submission. The site did not accept the login, so the task stopped without generating output."
+                else state.get("last_error") or "The site kept the login form open after submission. It may have rejected the saved credentials or require additional verification. Check the matching Vault email/password and any CAPTCHA or two-factor prompt. The agent stopped without claiming login succeeded."
             )
             return {
                 "status": "failed",
@@ -272,7 +426,37 @@ class BrowserAgentOrchestrator:
             }
 
         auth_flow = task_requests_login or login_required or state.get("login_approval_granted", False)
-        if auth_form_visible and auth_flow:
+        if (task_requests_signup and not signup_form_visible) or (task_requests_login and signup_form_visible):
+            wanted_action = "signup" if task_requests_signup else "login"
+            wanted_pattern = (
+                r"\b(sign\s*up|signup|register|join\s+for\s+free|create\s+account)\b"
+                if wanted_action == "signup"
+                else r"\b(log\s*in|login|sign\s*in)\b"
+            )
+            auth_switch_control = next((
+                item for item in snapshot.get("interactive_elements", [])
+                if re.search(wanted_pattern, " ".join(
+                    str(item.get(key, "")) for key in ("text", "aria_label", "label")
+                ), re.I)
+            ), None)
+            if auth_switch_control:
+                label = auth_switch_control.get("text") or auth_switch_control.get("aria_label") or ("Sign up" if wanted_action == "signup" else "Log in")
+                repeated_switch = any(
+                    step.get("success")
+                    and step.get("auth_switch_to") == wanted_action
+                    and step.get("url") == snapshot.get("url")
+                    for step in state.get("steps_history", [])
+                )
+                if repeated_switch:
+                    message = f"The site did not switch to its {wanted_action} form after clicking the visible control. The agent stopped to avoid repeating the same click."
+                    return {"status": "failed", "last_error": message, "next_action": {"action": "finish", "params": {}, "final_answer": message}}
+                decision = {
+                    "action": "click",
+                    "params": {"element_id": auth_switch_control["element_id"], "target_label": label, "target_tag": auth_switch_control.get("tag"), "auth_switch_to": wanted_action},
+                    "thought": f"Open the site's visible {wanted_action} form as requested.",
+                    "is_sensitive": wanted_action == "login",
+                }
+        if auth_form_visible and auth_flow and not task_requests_signup and not signup_form_visible:
             credentials = state.get("available_credentials", [])
             matching_credentials = self._credentials_for_url(credentials, snapshot.get("url", ""))
             credential = self._credential_for_url(
@@ -284,8 +468,9 @@ class BrowserAgentOrchestrator:
                 item for item in fields
                 if item.get("tag") == "input"
                 and str(item.get("type", "")).lower() != "password"
+                and (not password_form_key or item.get("form_key") == password_form_key)
                 and re.search(r"email|user(name)?|account|login", " ".join(
-                    str(item.get(key, "")) for key in ("placeholder", "aria_label", "name", "autocomplete")
+                    str(item.get(key, "")) for key in ("label", "placeholder", "aria_label", "name", "autocomplete")
                 ), re.I)
             ), None)
             if not credential:
@@ -299,9 +484,10 @@ class BrowserAgentOrchestrator:
                 message = "A login form is open, but no email or username field was found. The agent stopped without submitting credentials."
                 return {"status": "failed", "last_error": message, "next_action": {"action": "finish", "final_answer": message}}
 
-            history = state.get("steps_history", [])
-            username_entered = any(step.get("success") and step.get("field_role") == "username" for step in history)
-            password_entered = any(step.get("success") and step.get("field_role") == "password" for step in history)
+            # Use the live form values, not prior action history: sites can
+            # rerender a modal and silently clear fields after an earlier fill.
+            username_entered = bool(username_field.get("value_present"))
+            password_entered = bool(password_field.get("value_present"))
             if not username_entered:
                 decision = {
                     "action": "type",
@@ -319,6 +505,11 @@ class BrowserAgentOrchestrator:
             else:
                 submit_button = next((
                     item for item in fields
+                    if (
+                        item.get("in_form") and (not password_form_key or item.get("form_key") == password_form_key)
+                        or item.get("in_dialog")
+                    )
+                    if not item.get("disabled")
                     if re.search(r"\b(login|log\s*in|sign\s*in|signin|submit)\b", " ".join(
                         str(item.get(key, "")) for key in ("text", "aria_label", "name")
                     ), re.I)
@@ -332,13 +523,28 @@ class BrowserAgentOrchestrator:
                         "is_sensitive": True,
                     }
                 else:
+                    disabled_submit = next((
+                        item for item in fields
+                        if item.get("disabled") and (
+                            item.get("is_submit")
+                            or (item.get("in_dialog") and re.search(r"\b(login|log\s*in|sign\s*in|signin|submit)\b", " ".join(
+                                str(item.get(key, "")) for key in ("text", "aria_label", "name")
+                            ), re.I))
+                            or re.search(r"\b(login|log\s*in|sign\s*in|signin|submit)\b", " ".join(
+                                str(item.get(key, "")) for key in ("text", "aria_label", "name")
+                            ), re.I)
+                        )
+                    ), None)
+                    if disabled_submit:
+                        message = "The login form is not ready to submit: the website has disabled its login button. Check the visible field requirements and saved credential."
+                        return {"status": "failed", "last_error": message, "next_action": {"action": "finish", "params": {}, "final_answer": message}}
                     decision = {
                         "action": "press_key",
-                        "params": {"key": "Enter"},
+                        "params": {"key": "Enter", "element_id": password_field["element_id"]},
                         "thought": "Submit the completed login form with Enter.",
                         "is_sensitive": True,
                     }
-        elif (login_required or task_requests_login) and not login_submission_attempted:
+        elif (login_required or task_requests_login) and not task_requests_signup and not login_submission_attempted:
             login_control = next((
                 element for element in snapshot.get("interactive_elements", [])
                 if re.search(
@@ -401,23 +607,29 @@ class BrowserAgentOrchestrator:
                     "is_sensitive": bool(decision.get("is_sensitive", False)),
                 }
             else:
-                initial_target_is_named = bool(
-                    state.get("step_count", 0) == 0
-                    and proposed_host
+                # A user-named domain remains authorized for later navigation
+                # within that site (for example, the search-results route after
+                # opening amazon.com). Keep credential-based authorization
+                # limited to the initial destination.
+                target_is_named = bool(
+                    proposed_host
                     and (
-                        proposed_host in state.get("task", "").lower()
-                        or any(
-                            proposed_host == (urlparse(
-                                str(item.get("domain", ""))
-                                if "://" in str(item.get("domain", ""))
-                                else f"https://{item.get('domain', '')}"
-                            ).hostname or "").lower()
-                            for item in state.get("available_credentials", [])
+                        _host_matches_named_domain(proposed_host, state.get("task", ""))
+                        or (
+                            state.get("step_count", 0) == 0
+                            and any(
+                                proposed_host == (urlparse(
+                                    str(item.get("domain", ""))
+                                    if "://" in str(item.get("domain", ""))
+                                    else f"https://{item.get('domain', '')}"
+                                ).hostname or "").lower()
+                                for item in state.get("available_credentials", [])
+                            )
                         )
                     )
                 )
                 url_is_observed = absolute_proposal.rstrip("/").lower() in observed_urls
-                if not (proposal_is_explicit or url_is_observed or initial_target_is_named):
+                if not (proposal_is_explicit or url_is_observed or target_is_named):
                     route_terms = [
                         term for term in re.findall(r"[a-z0-9]+", urlparse(absolute_proposal).path.lower())
                         if len(term) > 2 and term not in {"html", "page", "index"}
@@ -449,6 +661,10 @@ class BrowserAgentOrchestrator:
             if element:
                 params["target_label"] = params.get("target_label") or element.get("text") or element.get("aria_label") or element.get("placeholder")
                 params["target_tag"] = params.get("target_tag") or element.get("tag")
+                params["target_in_form"] = bool(element.get("in_form"))
+                params["target_in_dialog"] = bool(element.get("in_dialog"))
+                params["target_form_key"] = element.get("form_key")
+                params["target_type"] = element.get("type")
                 params["target_url"] = params.get("target_url") or element.get("url")
                 decision = {**decision, "params": params}
 
@@ -467,6 +683,20 @@ class BrowserAgentOrchestrator:
         return "safety_gate"
 
     @staticmethod
+    def _requested_search_query(task: str) -> Optional[str]:
+        """Extract the user's search phrase so it can be retried after login."""
+        match = re.search(r"\bsearch(?:\s+for)?\s+(.+)", str(task or ""), re.I | re.S)
+        if not match:
+            return None
+        query = re.split(
+            r"\b(?:and\s+(?:then\s+)?(?:return|give|show|list|provide)|then\s+(?:return|give|show|list|provide)|return|give\s+me|show\s+me)\b",
+            match.group(1),
+            maxsplit=1,
+            flags=re.I,
+        )[0].strip(" \t\r\n,.;:!?\"'")
+        return query or None
+
+    @staticmethod
     def _login_required(page_text: str) -> bool:
         normalized = " ".join(str(page_text or "").lower().split())
         return bool(re.search(
@@ -480,6 +710,8 @@ class BrowserAgentOrchestrator:
         normalized = " ".join(str(page_text or "").lower().split())
         return bool(re.search(
             r"invalid credentials?|incorrect (password|username)|wrong (password|username)|"
+            r"(password|email|username).{0,40}(incorrect|invalid|wrong)|"
+            r"(incorrect|invalid|wrong).{0,40}(password|email|username)|"
             r"authentication failed|unable to (log\s*in|sign\s*in)",
             normalized,
         ))
@@ -657,7 +889,8 @@ class BrowserAgentOrchestrator:
         )
         field_role = self._field_role(target_element)
         login_submission = approval_manager.is_login_submission(
-            action, params, element=target_element, dom_snapshot=state.get("dom_snapshot")
+            action, params, element=target_element, dom_snapshot=state.get("dom_snapshot"),
+            task=state.get("task", ""),
         )
         form_submission_candidate = bool(
             action == "click"
@@ -705,6 +938,7 @@ class BrowserAgentOrchestrator:
             "action":          action,
             "target_label":    target_label,
             "field_role":      field_role,
+            "auth_switch_to":  params.get("auth_switch_to"),
             "login_submission": bool(login_submission),
             "form_submission": bool(form_submission_candidate or (result.get("data") or {}).get("form_submission")),
             "submission_confirmed": bool((result.get("data") or {}).get("submission_confirmed")),

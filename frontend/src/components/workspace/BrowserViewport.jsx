@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from "react";
-import { ChevronLeft, ChevronRight, Play, Pause, Globe } from "lucide-react";
+import { ChevronLeft, ChevronRight, Play, Pause, Globe, Loader2 } from "lucide-react";
 
 const API_BASE = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
 
@@ -22,12 +22,13 @@ function resolveScreenshotUrl(step) {
   return null;
 }
 
-export default function BrowserViewport({ steps = [], activeStepIndex = 0, onSelectStep, isRunning = false }) {
+export default function BrowserViewport({ steps = [], activeStepIndex = 0, onSelectStep, isRunning = false, runStatus }) {
   const safeSteps = Array.isArray(steps) ? steps : [];
   const numericIndex = Number.isFinite(Number(activeStepIndex)) ? Number(activeStepIndex) : 0;
   const safeIndex = Math.max(0, Math.min(numericIndex, Math.max(0, safeSteps.length - 1)));
 
   const [isPlaying, setIsPlaying] = useState(false);
+  const [imageFailed, setImageFailed] = useState(false);
   const indexRef = useRef(safeIndex);
   indexRef.current = safeIndex;
 
@@ -65,6 +66,10 @@ export default function BrowserViewport({ steps = [], activeStepIndex = 0, onSel
   const currentStep = safeSteps[safeIndex] || null;
   const screenshotSrc = resolveScreenshotUrl(currentStep);
 
+  useEffect(() => {
+    setImageFailed(false);
+  }, [screenshotSrc]);
+
   return (
     <div className="flex flex-col flex-1 w-full min-w-0 min-h-[460px] rounded-2xl bg-[#111116]/90 border border-white/10 overflow-hidden">
       {/* Top Browser Chrome Bar */}
@@ -76,26 +81,38 @@ export default function BrowserViewport({ steps = [], activeStepIndex = 0, onSel
         </div>
         <div className="flex items-center gap-2 px-3 py-1 rounded-lg bg-black/40 border border-white/5 text-xs text-zinc-400 max-w-md truncate mx-3">
           <Globe className="w-3.5 h-3.5 text-violet-400 shrink-0" />
-          <span className="truncate">{currentStep?.url || "about:blank"}</span>
+          <span className="truncate">{currentStep?.url || (isRunning ? "Starting browser session…" : "No page captured")}</span>
         </div>
         <span className="text-xs text-zinc-400 font-medium shrink-0">
-          {safeSteps.length > 0 ? `Step ${safeIndex + 1} of ${safeSteps.length}` : "Idle"}
+          {safeSteps.length > 0
+            ? `Step ${safeIndex + 1} of ${safeSteps.length}`
+            : isRunning ? "Starting" : runStatus === "failed" ? "Stopped" : "Ready"}
         </span>
       </div>
 
       {/* Screenshot Viewport */}
       <div className="relative flex-1 flex items-center justify-center bg-[#09090D] overflow-hidden min-h-[360px]">
-        {screenshotSrc ? (
+        {screenshotSrc && !imageFailed ? (
           <img
             src={screenshotSrc}
             alt={`Step ${safeIndex + 1}`}
             className="w-full h-full object-contain transition-opacity duration-300"
+            onError={() => setImageFailed(true)}
           />
-        ) : (
-          <p className="text-sm text-zinc-500">
-            {isRunning ? "Executing browser steps in headless Chromium..." : "No browser frame captured yet."}
-          </p>
-        )}
+        ) : imageFailed ? (
+            <p className="text-sm text-zinc-400">Screenshot unavailable for this step.</p>
+          ) : isRunning && safeSteps.length === 0 ? (
+            <div className="flex flex-col items-center gap-3 text-center px-6" role="status" aria-live="polite">
+              <Loader2 className="w-7 h-7 text-violet-400 animate-spin" />
+              <div>
+                <p className="text-sm font-medium text-zinc-200">Starting your browser session</p>
+                <p className="text-xs text-zinc-500 mt-1">The first page preview will appear here.</p>
+              </div>
+            </div>
+          ) : (
+            <p className="text-sm text-zinc-500">No browser preview is available for this step yet.</p>
+          )}
+        
       </div>
 
       {/* Bottom Replay Scrubber & Play/Pause Controls */}

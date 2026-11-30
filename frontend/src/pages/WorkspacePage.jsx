@@ -30,6 +30,14 @@ export default function WorkspacePage({
   }, [currentRun?.run_id]);
 
   const isIdle = !currentRun && !running;
+  const hasRunOutput = Boolean(
+    currentRun && (
+      (currentRun.steps_history || []).length
+      || (currentRun.extracted_data || []).length
+      || currentRun.final_summary
+      || ["completed", "failed", "stopped"].includes(currentRun.status)
+    )
+  );
 
   return (
     <div
@@ -73,24 +81,27 @@ export default function WorkspacePage({
                 activeStepIndex={selectedStepIdx}
                 onSelectStep={setSelectedStepIdx}
                 isRunning={running}
+                runStatus={currentRun.status}
               />
             </div>
             <div className="lg:col-span-4 flex">
               <StepTimeline
                 steps={steps}
-                selectedIdx={selectedStepIdx}
+                selectedStepIdx={selectedStepIdx}
                 onSelect={setSelectedStepIdx}
-                activeStepIndex={selectedStepIdx}
                 onSelectStep={setSelectedStepIdx}
+                isRunning={running}
               />
             </div>
           </div>
 
-          <RunResultCard
-            run={currentRun}
-            onExport={onExport}
-            onSaveWorkflow={onSaveWorkflow}
-          />
+          {hasRunOutput && (
+            <RunResultCard
+              run={currentRun}
+              onExport={onExport}
+              onSaveWorkflow={onSaveWorkflow}
+            />
+          )}
         </>
       )}
     </div>

@@ -10,14 +10,14 @@ class Settings(BaseSettings):
 
     # Primary & Fallback LLM Configuration (loaded from .env)
     PRIMARY_PROVIDER: str = "groq"
-    PRIMARY_MODEL: str = "qwen/qwen3.8-27b"
+    PRIMARY_MODEL: str = "openai/gpt-oss-120b"
     GOOGLE_API_KEY: str = ""
 
     FALLBACK_PROVIDER: str = "groq"
     GROQ_API_KEY: str = ""
     FALLBACK_GROQ_API_KEY: Optional[str] = None
-    GROQ_PLANNER_MODEL: str = "qwen/qwen3.8-27b"
-    GROQ_VISION_MODEL: str = "qwen/qwen3.8-27b"
+    GROQ_PLANNER_MODEL: str = "openai/gpt-oss-120b"
+    GROQ_VISION_MODEL: str = "openai/gpt-oss-120b"
 
     # Firebase Admin SDK
     FIREBASE_CREDENTIALS_PATH: str = "firebase-service-account.json"

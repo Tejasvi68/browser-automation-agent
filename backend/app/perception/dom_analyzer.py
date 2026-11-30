@@ -12,6 +12,7 @@ The formatted output looks like:
   [3] <button>  text="Add to cart"
 """
 
+import asyncio
 from typing import Any, Dict, List
 
 from playwright.async_api import Page
@@ -36,7 +37,17 @@ DOM_EXTRACTION_SCRIPT = """
   };
 
   // Prefer elements inside the main content area first
-  const mainRoot   = document.querySelector('main, #search, [role="main"]') || document.body;
+  // During a navigation the document can exist before <body> is attached.
+  // The document element is a safe query root during that brief interval.
+  const mainRoot   = document.querySelector('main, #search, [role="main"]') || document.body || document.documentElement;
+  if (!mainRoot) {
+    return {
+      title: document.title,
+      url: window.location.href,
+      interactive_elements: [],
+      visible_text_snippet: ''
+    };
+  }
   const mainNodes  = Array.from(mainRoot.querySelectorAll('a[href], button, input, select, textarea, [role="button"]'));
   const allNodes   = Array.from(document.querySelectorAll('input, select, textarea, a[href], button, [role="button"]'));
   const formNodes  = allNodes.filter(el => el.closest('form'));
@@ -55,6 +66,22 @@ DOM_EXTRACTION_SCRIPT = """
     seen.add(el);
     return true;
   });
+
+  // Prefer an explicit modal/dialog. Some sites omit dialog roles, so fall
+  // back to the nearest substantial visible container around the password
+  // input instead of classifying the marketing page behind it.
+  let dialogRoot = [...document.querySelectorAll('[role="dialog"], [aria-modal="true"]')].find(el => isInteractable(el));
+  if (!dialogRoot) {
+    const authInput = [...document.querySelectorAll('input[type="password"]')].find(isInteractable);
+    for (let node = authInput?.parentElement; node && node !== document.body; node = node.parentElement) {
+      const rect = node.getBoundingClientRect();
+      const text = (node.innerText || '').trim();
+      if (rect.width > 320 && rect.height > 200 && text.length > 35) {
+        dialogRoot = node;
+        break;
+      }
+    }
+  }
 
   const elements = [];
   let index = 1;
@@ -107,7 +134,9 @@ DOM_EXTRACTION_SCRIPT = """
       autocomplete,
       in_form: Boolean(form),
       form_key: formKey,
+      in_dialog: Boolean(dialogRoot && dialogRoot.contains(el)),
       is_submit: isSubmit,
+      disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
       url: fullHref.slice(0, 140),
     });
 
@@ -116,17 +145,19 @@ DOM_EXTRACTION_SCRIPT = """
   }
 
   // Also grab a text snippet of visible page content for the planner
-  const textRoot   = document.querySelector('main, #search, [role="main"]') || document.body;
+  const textRoot   = document.querySelector('main, #search, [role="main"]') || document.body || document.documentElement;
   const pageText   = (textRoot ? textRoot.innerText : '')
     .replace(/\\n{3,}/g, '\\n\\n')
     .trim()
     .slice(0, 1400);
+  const dialogText = (dialogRoot?.innerText || '').replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, 1200);
 
   return {
     title:                document.title,
     url:                  window.location.href,
     interactive_elements: elements,
     visible_text_snippet: pageText,
+    dialog_text_snippet:  dialogText,
   };
 }
 """
@@ -140,7 +171,29 @@ class DOMAnalyzer:
         Runs the extraction script in the page and returns a structured snapshot.
         The snapshot includes the page title, URL, interactive elements, and a text snippet.
         """
-        return await page.evaluate(DOM_EXTRACTION_SCRIPT)
+        # Actions such as submitting a search can start navigation just before
+        # the next perception pass. In that short window Chromium destroys the
+        # old JS context, so wait for the destination document and retry.
+        for attempt in range(3):
+            try:
+                return await page.evaluate(DOM_EXTRACTION_SCRIPT)
+            except Exception as exc:
+                error = str(exc).lower()
+                navigation_race = any(marker in error for marker in (
+                    "execution context was destroyed",
+                    "most likely because of a navigation",
+                    "frame was detached",
+                ))
+                if not navigation_race or attempt == 2 or page.is_closed():
+                    raise
+                try:
+                    await page.wait_for_load_state("domcontentloaded", timeout=5000)
+                except Exception:
+                    # A single-page app may replace its document without a
+                    # conventional load event; a brief delay still lets the
+                    # replacement execution context become available.
+                    await asyncio.sleep(0.3)
+        raise RuntimeError("Could not inspect the page after navigation.")
 
     def format_for_prompt(self, snapshot: Dict[str, Any]) -> str:
         """
@@ -163,6 +216,10 @@ class DOMAnalyzer:
             "\nInteractive Elements (use element_id for click/type):",
         ]
 
+        if snapshot.get("dialog_text_snippet"):
+            lines.append("\nActive Dialog Text:")
+            lines.append(snapshot["dialog_text_snippet"])
+
         for el in snapshot.get("interactive_elements", []):
             parts = [f"[{el['element_id']}] <{el['tag']}>"]
             if el.get("type"):        parts.append(f"type={el['type']}")
@@ -175,7 +232,9 @@ class DOMAnalyzer:
             if el.get("label"):       parts.append(f'label="{el["label"]}"')
             if el.get("autocomplete"):parts.append(f'autocomplete="{el["autocomplete"]}"')
             if el.get("form_key"):    parts.append(f'form="{el["form_key"]}"')
+            if el.get("in_dialog"):   parts.append("in_dialog=true")
             if el.get("is_submit"):   parts.append("form_submit=true")
+            if el.get("disabled"):    parts.append("disabled=true")
             if el.get("url"):         parts.append(f'url="{el["url"]}"')
             lines.append("  " + "  |  ".join(parts))
 

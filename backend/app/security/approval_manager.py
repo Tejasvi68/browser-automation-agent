@@ -10,6 +10,7 @@ All state is kept in memory (a plain dict). A production deployment would
 persist this in Redis or the database to survive server restarts.
 """
 
+import re
 from typing import Any, Dict, Optional
 
 from app.config import agent_yaml_config
@@ -71,6 +72,7 @@ class ApprovalManager:
         dangerous_button_keywords = (
             "submit", "send", "pay", "checkout", "purchase", "delete",
             "login", "log in", "log-in", "sign in", "sign-in", "signin",
+            "sign up", "signup", "register", "create account", "join for free",
         )
         if action == "click" and (
             field_type == "submit"
@@ -121,7 +123,10 @@ class ApprovalManager:
         if action == "press_key" and str(params.get("key", "")).lower() in ("enter", "return") and page_has_password:
             return True
         if action == "click":
-            login_words = ("login", "log in", "log-in", "sign in", "sign-in", "signin", "authenticate")
+            login_words = (
+                "login", "log in", "log-in", "sign in", "sign-in", "signin", "authenticate",
+                "already have an account", "existing account",
+            )
             if any(word in field_label for word in login_words):
                 return True
             if page_has_password and field_type == "submit":
@@ -135,13 +140,20 @@ class ApprovalManager:
         params: Dict[str, Any],
         element: Optional[Dict[str, Any]] = None,
         dom_snapshot: Optional[Dict[str, Any]] = None,
+        task: str = "",
     ) -> bool:
         """Returns True for the action that submits the login form."""
+        if re.search(r"\b(sign\s*up|signup|register|create\s+(?:(?:an?|new)\s+)?account)\b", task, re.I):
+            return False
         element = element or {}
-        page_has_password = any(
-            str(item.get("type", "")).lower() == "password"
-            for item in (dom_snapshot or {}).get("interactive_elements", [])
-        )
+        page_elements = (dom_snapshot or {}).get("interactive_elements", [])
+        page_has_password = any(str(item.get("type", "")).lower() == "password" for item in page_elements)
+        auth_copy = " ".join((
+            str((dom_snapshot or {}).get("dialog_text_snippet", "")),
+            " ".join(str(item.get(key, "")) for item in page_elements if item.get("in_dialog") for key in ("text", "label", "placeholder", "aria_label", "name")),
+        ))
+        if re.search(r"join\s+pinterest\s+for\s+free|create\s+(an?\s+)?account|confirm\s+password|new\s+password", auth_copy, re.I):
+            return False
         label = " ".join(str(value or "") for value in (
             params.get("selector"), params.get("target_label"), element.get("text"), element.get("aria_label"),
         )).lower()
@@ -149,7 +161,7 @@ class ApprovalManager:
             return True
         if action == "type" and params.get("press_enter") and page_has_password:
             return True
-        if action == "click" and page_has_password and (
+        if action == "click" and page_has_password and (element.get("in_form") or element.get("in_dialog")) and (
             str(element.get("type", "")).lower() == "submit"
             or "submit" in str(params.get("selector", "")).lower()
             or any(word in label for word in ("login", "log in", "sign in", "signin", "submit"))
