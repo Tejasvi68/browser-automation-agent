@@ -14,6 +14,17 @@ Saved-run status means the application stored the run as `completed`. The title-
 | SW-002 | Saved workflow — page title | Open `the-internet.herokuapp.com` and report the page title. | Report the page's actual document title. | Completed run returned `The Internet`. | PASS |
 | SW-003 | Wikipedia extraction | Open [Wikipedia's List of self-help books](https://en.wikipedia.org/wiki/List_of_self-help_books) and return the first five listed book titles and authors. | Return five title-author pairs from the list, with a source link. The page is a list of notable books; it does not provide ratings, so the result must not be described as a rating ranking. | Completed run returned five pairs: Enchiridone of Epictetus — Epictetus; Meditations — Marcus Aurelius; As a Man Thinketh — James Allen; The Master Key System — Charles F. Haanel; How to Win Friends and Influence People — Dale Carnegie. The first title is misspelled in the final response; the extracted page text has `Enchiridion`. | PASS WITH NOTE — task completed and five pairs returned; first-title spelling needs correction. |
 
+## Saved Workflows screen — screenshot review cases
+
+The following cases document the supplied screenshot of the Saved Workflows page (`localhost:5173`). They record visible UI evidence only; they are not claims that the workflows were replayed or that the page was independently re-run during this update.
+
+| ID | Feature | Screenshot check | Expected result | Observed result | Status |
+|---|---|---|---|---|---|
+| UI-SW-001 | Saved workflow list | Open Saved Workflows with the screenshot's saved data. | Show the seven saved workflow cards and a sidebar Saved Workflows count of 7. | Seven cards are visible: Top 5 Hacker News, Gen-T AI About us page, Portfolio From submit, 1. page title, checkbox, Voice search amazon, and flipkart headphones. The active Saved Workflows navigation item shows count 7. | SCREENSHOT OBSERVED |
+| UI-SW-002 | Workflow card content | Inspect the visible card names and task prompts. | Each card displays its workflow name and original task prompt. | All seven cards show a name and prompt. The prompts cover Hacker News story extraction, a Gen-T AI About Us page, portfolio contact form submission, page title extraction, checkbox status, Amazon laptop search, and Flipkart headphone suggestions. | SCREENSHOT OBSERVED |
+| UI-SW-003 | Replay controls | Inspect each saved workflow card. | Each card provides a Replay Workflow control. | A Replay Workflow button is visible on all seven cards. Replay behavior is not established by this screenshot. | SCREENSHOT OBSERVED |
+| UI-SW-004 | Saved Workflows layout and adjacent navigation | Inspect page layout and sidebar state. | Show a two-column card grid at the captured desktop width, with Saved Workflows selected and Credential Vault count visible. | Cards appear in two columns; Saved Workflows is selected; Credential Vault shows count 4. | SCREENSHOT OBSERVED |
+
 ## Unit and security cases
 
 | ID | Feature | Input / action | Expected result | Observed result | Status |
