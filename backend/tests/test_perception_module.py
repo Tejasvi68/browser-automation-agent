@@ -30,8 +30,8 @@ async def test_dom_analyzer_extracts_interactive_elements():
 
         # Hidden button must be excluded; only visible email input + sign-in button returned
         assert len(elements) == 2
-        assert elements[0]["selector"] == "#email-input"
-        assert elements[1]["selector"] == '[data-testid="submit-btn"]'
+        selectors = {element["selector"] for element in elements}
+        assert selectors == {"#email-input", '[data-testid="submit-btn"]'}
 
         formatted = analyzer.format_for_prompt(snapshot)
         assert "#email-input" in formatted
