@@ -1,13 +1,21 @@
 import { useEffect, useRef, useState } from "react";
 import { onAuthStateChanged, signOut } from "firebase/auth";
 import { auth } from "./firebase";
-import api from "./api/client";
+import api, { API_BASE_URL } from "./api/client";
 import Sidebar from "./components/layout/Sidebar";
 import TopHeader from "./components/layout/TopHeader";
 import AuthPage from "./pages/AuthPage";
 import WorkspacePage from "./pages/WorkspacePage";
 import WorkflowsPage from "./pages/WorkflowsPage";
 import VaultPage from "./pages/VaultPage";
+
+function describeApiError(error, operation) {
+  if (error?.response?.data?.detail) return error.response.data.detail;
+  if (!error?.response) {
+    return `Could not reach the backend at ${API_BASE_URL} while ${operation}. Check that the backend is running and that VITE_API_BASE_URL points to it.`;
+  }
+  return error?.message || `The backend request failed while ${operation}.`;
+}
 
 export default function App() {
   const [user, setUser] = useState(null);
@@ -87,18 +95,29 @@ export default function App() {
       // Poll live every 1s while status is "running" so screenshots & steps stream in real time
       if (initialRun.status === "running" && initialRun.run_id) {
         await new Promise((resolve) => {
+          let consecutiveFailures = 0;
+          let pollInFlight = false;
           const pollTimer = setInterval(async () => {
+            if (pollInFlight) return;
+            pollInFlight = true;
             try {
               const statusRes = await api.get(`/runs/${initialRun.run_id}`);
+              consecutiveFailures = 0;
               const updated = statusRes.data;
               setCurrentRun(updated);
               if (updated.status !== "running") {
                 clearInterval(pollTimer);
                 resolve();
               }
-            } catch {
-              clearInterval(pollTimer);
-              resolve();
+            } catch (error) {
+              consecutiveFailures += 1;
+              if (consecutiveFailures >= 3) {
+                clearInterval(pollTimer);
+                setRunError(describeApiError(error, "checking the run status"));
+                resolve();
+              }
+            } finally {
+              pollInFlight = false;
             }
           }, 1000);
         });
@@ -106,7 +125,7 @@ export default function App() {
 
       await refreshAll();
     } catch (err) {
-      setRunError(err.response?.data?.detail || err.message);
+      setRunError(describeApiError(err, "starting the run"));
     } finally {
       setRunning(false);
     }
@@ -123,7 +142,7 @@ export default function App() {
       setCurrentRun(res.data);
       await refreshAll();
     } catch (err) {
-      setRunError(err.response?.data?.detail || err.message);
+      setRunError(describeApiError(err, "stopping the run"));
     } finally {
       stopRequestedRunId.current = null;
       setStopping(false);
@@ -170,7 +189,7 @@ export default function App() {
       keepPolling = false;
       await pollRequest;
       if (stopRequestedRunId.current !== runId) {
-        setRunError(err.response?.data?.detail || err.message);
+        setRunError(describeApiError(err, "submitting the approval decision"));
       }
     } finally {
       setRunning(false);

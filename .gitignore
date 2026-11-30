@@ -18,6 +18,10 @@ backend/screenshots/
 backend/*.db
 backend/*.sqlite3
 backend/chroma_db/
+backend/.coverage
+backend/htmlcov/
+backend/test-results/*
+!backend/test-results/agent_eval_results.csv
 
 # IDE & OS
 .vscode/
